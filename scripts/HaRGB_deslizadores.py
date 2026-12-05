@@ -1,15 +1,22 @@
 # HaRGB_deslizadores.py
-# Ventana con deslizadores para Siril 1.4+ (menú Scripts).
+# Ventana de revelado para Siril 1.4+ (menú Scripts).
 #
-# Parte de rgb.fit y ha.fit (salidas de los scripts 01 y 02) en la
-# carpeta de trabajo de Siril, y permite ajustar con vista previa:
-#   - Intensidad del H-alpha
-#   - Cantidad de estirado
-#   - Cantidad de estrellas (tras separarlas con StarNet)
-# Al guardar crea final.fit, final.tif y final.jpg.
+# Parte de rgb.fit y ha.fit (salidas de los scripts 01 y 02) en la carpeta de
+# trabajo de Siril.
+#
+# 1. Preparar (una vez, ~1 min; queda guardado en la carpeta "revelado"):
+#    alinea el Ha con el RGB, recorta a la zona común, separa las estrellas
+#    con StarNet sobre los datos lineales y quita el fondo (RBF) de las
+#    imágenes sin estrellas.
+# 2. Deslizadores con vista previa en vivo: Ha, estirado, color, ruido y
+#    estrellas. Ninguno obliga a repetir el paso 1.
+# 3. Guardar: fusiona nebulosa y estrellas a resolución completa y crea
+#    final.fit/.tif/.jpg, más nebulosa.tif y estrellas.tif por separado.
 #
 # Si no hay ha.fit, funciona solo con el RGB (deslizador Ha desactivado).
 
+import glob
+import math
 import os
 import shutil
 import time
@@ -23,19 +30,22 @@ except Exception:
 
 import numpy as np
 import tkinter as tk
+from numpy.lib.stride_tricks import sliding_window_view
 from tkinter import ttk, messagebox
 from PIL import Image, ImageTk
 
-PREVIEW_MAX = 900  # px de lado mayor en la vista previa
+PREVIEW_MAX = 900   # px de lado mayor en la vista previa
+CARPETA = "revelado"  # archivos intermedios y caché del paso 1
+VERSION_CACHE = "2"   # cambiarla obliga a rehacer el paso 1
 
 siril = s.SirilInterface()
 siril.connect()
 
 
-# ---------------------------------------------------------------- utilidades
+# ---------------------------------------------------------------- Siril
 def cmd(*args):
     siril.cmd(*args)
-    if args[0] in ("load", "save", "crop", "starnet"):
+    if args[0] in ("load", "save", "crop", "starnet", "subsky"):
         # Estos comandos refrescan la ventana de Siril en segundo plano. Si el
         # siguiente llega antes de que termine, Siril 1.4 puede cerrarse
         # (signal 11 en display_filename_idle): se le deja un momento.
@@ -53,15 +63,121 @@ def load_px(name):
     return a
 
 
-def igualar(ha, ref, lo=0.0, hi=0.92):
-    """Como linear_match de Siril: ajusta ha ≈ ref con una recta (mínimos
-    cuadrados) usando solo los píxeles de ref dentro de [lo, hi]."""
-    h, r = ha[::2, ::2].ravel(), ref[::2, ::2].ravel()
-    m = (r >= lo) & (r <= hi)
-    a, b = np.polyfit(h[m], r[m], 1)
-    return (a * ha + b).astype(np.float32)
+def guardar_px(img, plantilla, nombre, formatos):
+    """Pone img en la imagen 'plantilla' de Siril y la guarda."""
+    cmd("load", plantilla)
+    with siril.image_lock():  # Siril exige reservar el hilo para cambiar la imagen
+        siril.set_image_pixeldata(np.ascontiguousarray(img, dtype=np.float32))
+    for f in formatos:
+        if f == "fit":
+            cmd("save", nombre)
+        elif f == "tif":
+            cmd("savetif", nombre)
+        elif f == "jpg":
+            cmd("savejpg", nombre, "95")
 
 
+# ---------------------------------------------------------------- información
+def leer_cabecera(path):
+    """Tarjetas de la cabecera FITS (sin leer los píxeles)."""
+    cab = {}
+    try:
+        with open(path, "rb") as f:
+            while True:
+                bloque = f.read(2880)
+                if len(bloque) < 2880:
+                    break
+                for i in range(0, 2880, 80):
+                    tarjeta = bloque[i:i + 80].decode("ascii", "replace")
+                    clave = tarjeta[:8].strip()
+                    if clave == "END":
+                        return cab
+                    if tarjeta[8:10] == "= ":
+                        valor = tarjeta[10:]
+                        if valor.strip().startswith("'"):
+                            valor = valor.strip()[1:].split("'")[0].strip()
+                        else:
+                            valor = valor.split("/")[0].strip()
+                        cab[clave] = valor
+    except OSError:
+        pass
+    return cab
+
+
+def leer_secuencia(carpeta):
+    """Fotos y calidad del registro, de la secuencia r_*.seq más reciente."""
+    seqs = sorted(glob.glob(os.path.join(carpeta, "r_*.seq")), key=os.path.getmtime)
+    if not seqs:
+        return None
+    total = usadas = None
+    fwhm, redondez, estrellas = [], [], []
+    with open(seqs[-1]) as f:
+        for linea in f:
+            p = linea.split()
+            if not p:
+                continue
+            if p[0] == "S":
+                total, usadas = int(p[3]), int(p[4])
+            elif p[0].startswith("R") and len(p) > 6:
+                fwhm.append(float(p[1]))
+                redondez.append(float(p[3]))
+                estrellas.append(int(float(p[6])))
+    return {"total": total, "usadas": usadas, "fwhm": fwhm,
+            "redondez": redondez, "estrellas": estrellas}
+
+
+def _num(cab, clave):
+    try:
+        return float(cab[clave])
+    except (KeyError, ValueError):
+        return None
+
+
+def _duracion(seg):
+    seg = int(round(seg))
+    h, m = divmod(seg // 60, 60)
+    return f"{h} h {m:02d} min" if h else f"{m} min {seg % 60:02d} s"
+
+
+def resumen_apilado(fit, carpeta_proceso, nombre):
+    cab = leer_cabecera(fit)
+    if not cab:
+        return f"{nombre}: no encontrado"
+    n = _num(cab, "STACKCNT")
+    exp = _num(cab, "EXPTIME")
+    total = _num(cab, "LIVETIME")
+    partes = []
+    if n:
+        seq = leer_secuencia(carpeta_proceso)
+        if seq and seq["total"]:
+            partes.append(f"{int(n)} de {seq['total']} fotos")
+        else:
+            partes.append(f"{int(n)} fotos")
+    if exp:
+        partes[-1:] = [(partes[-1] + " × " if partes else "") + f"{exp:g} s"]
+    if total:
+        partes.append(f"total {_duracion(total)}")
+    iso = _num(cab, "ISOSPEED")
+    if iso:
+        partes.append(f"ISO {iso:g}")
+    focal, f_num = _num(cab, "FOCALLEN"), _num(cab, "APERTURE")
+    if focal:
+        partes.append(f"{focal:.0f} mm" + (f" f/{f_num:.1f}" if f_num else ""))
+    linea1 = f"{nombre}: " + " · ".join(partes)
+
+    det = []
+    seq = leer_secuencia(carpeta_proceso)
+    if seq and seq["fwhm"]:
+        fw = seq["fwhm"]
+        det.append(f"FWHM {np.mean(fw):.1f} px ({min(fw):.1f}–{max(fw):.1f})")
+        det.append(f"redondez {np.mean(seq['redondez']):.2f}")
+    fecha = cab.get("DATE-OBS", "")
+    if fecha:
+        det.append(fecha.replace("T", " ")[:16] + " UT")
+    return linea1 + ("\n    " + " · ".join(det) if det else "")
+
+
+# ---------------------------------------------------------------- numpy
 def mono(a):
     return np.squeeze(a)
 
@@ -74,6 +190,15 @@ def midtone_for(med, target):
     """Valor de medios tonos que lleva la mediana 'med' al fondo 'target'."""
     med = float(np.clip(med, 1e-6, 0.999))
     return med * (1.0 - target) / (med - 2.0 * target * med + target)
+
+
+def igualar(ha, ref, lo=0.0, hi=0.92):
+    """Como linear_match de Siril: ajusta ha ≈ ref con una recta (mínimos
+    cuadrados) usando solo los píxeles de ref dentro de [lo, hi]."""
+    h, r = ha[::2, ::2].ravel(), ref[::2, ::2].ravel()
+    m = (r >= lo) & (r <= hi)
+    a, b = np.polyfit(h[m], r[m], 1)
+    return (a * ha + b).astype(np.float32)
 
 
 def zona_comun(ha_alineado, margen=16):
@@ -96,230 +221,448 @@ def zona_comun(ha_alineado, margen=16):
     return y0 + margen, y1 - margen, x0 + margen, x1 - margen
 
 
-def mezclar_ha(r, g, b, ha, k):
-    """Rojo: max(R, Ha*k). Azul: un poco del exceso de Ha (tono rosado)."""
+def reducir(a, f, modo="media"):
+    """Reduce por bloques f×f (media o máximo) los dos últimos ejes."""
+    if f == 1:
+        return a
+    h, w = a.shape[-2:]
+    a = a[..., :h // f * f, :w // f * f]
+    a = a.reshape(a.shape[:-2] + (h // f, f, w // f, f))
+    return a.max(axis=(-3, -1)) if modo == "max" else a.mean(axis=(-3, -1))
+
+
+def filtro_max(a, r):
+    """Máximo en una ventana (2r+1)² de una imagen 2D."""
+    p = np.pad(a, r, mode="edge")
+    p = sliding_window_view(p, 2 * r + 1, axis=0).max(axis=-1)
+    return sliding_window_view(p, 2 * r + 1, axis=1).max(axis=-1)
+
+
+def _caja(a, r, eje):
+    a = np.moveaxis(a, eje, -1)
+    p = np.pad(a, [(0, 0)] * (a.ndim - 1) + [(r + 1, r)], mode="edge")
+    c = np.cumsum(p, axis=-1, dtype=np.float64)
+    out = (c[..., 2 * r + 1:] - c[..., :-(2 * r + 1)]) / (2 * r + 1)
+    return np.moveaxis(out.astype(np.float32), -1, eje)
+
+
+def desenfocar(a, r):
+    """Aproximación de un desenfoque gaussiano: tres pasadas de caja."""
+    r = int(round(r))
+    if r < 1:
+        return a
+    for _ in range(3):
+        a = _caja(_caja(a, r, -1), r, -2)
+    return a
+
+
+def smoothstep(x, a, b):
+    t = np.clip((x - a) / (b - a), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def asinh_color(x, beta):
+    """Estirado arcsinh sobre la luminancia, conservando el color."""
+    lum = np.maximum(x.mean(axis=0), 1e-7)
+    y = x * (np.arcsinh(beta * lum) / (np.arcsinh(beta) * lum))
+    mx = y.max(axis=0)
+    return np.where(mx > 1, y / np.maximum(mx, 1e-7), y)
+
+
+def contraste(x, c, pivote):
+    """Curva en S sobre la luminancia que deja fijo el 'pivote' (el fondo):
+    oscurece por debajo y abre los medios tonos por encima."""
+    if c <= 0:
+        return x
+    g = 1.0 + c
+    lum = np.clip(x.mean(axis=0), 1e-7, 1)
+    p = float(np.clip(pivote, 0.02, 0.9))
+    nueva = np.where(lum < p, p * (lum / p) ** g,
+                     p + (1 - p) * ((lum - p) / (1 - p)) ** (1 / g))
+    return np.clip(x * (nueva / lum), 0, 1)
+
+
+def saturar(x, s):
+    lum = x.mean(axis=0)
+    return np.clip(lum + (x - lum) * s, 0, 1)
+
+
+def screen(base, capa):
+    return 1.0 - (1.0 - base) * (1.0 - capa)
+
+
+# ---------------------------------------------------------------- revelado
+DEFAULTS = {
+    "ha": 2.0,         # intensidad del H-alpha
+    "negro": 0.0,      # punto negro (+ = fondo más oscuro)
+    "estirado": 1.5,   # log10 de beta del arcsinh
+    "fondo": 0.15,     # nivel del fondo tras estirar
+    "contraste": 0.3,
+    "saturacion": 1.3,
+    "temperatura": 0.0,
+    "tinte": 0.0,
+    "ruido_color": 0.6,
+    "ruido_fondo": 0.3,
+    "brillo_est": 0.85,
+    "color_est": 0.8,
+    "quitar_est": 0.25,
+}
+
+
+def balance(p):
+    t, ti = p["temperatura"], p["tinte"]
+    return np.array([2 ** (0.4 * t), 2 ** (-0.4 * ti), 2 ** (-0.4 * t)],
+                    dtype=np.float32)[:, None, None]
+
+
+def mezclar(neb, ha, k, bg):
+    """Rojo: max(R, Ha·k) sobre el fondo; un 15 % del exceso va al azul
+    para que las zonas HII salgan rosadas y no rojo sangre."""
     if ha is None or k <= 0:
-        return np.stack([r, g, b])
-    ha_k = ha * k
-    r2 = np.maximum(r, ha_k)
-    b2 = b + 0.15 * np.maximum(ha_k - r, 0)
-    return np.clip(np.stack([r2, g, b2]), 0, 1)
+        return neb
+    r = np.maximum(neb[0], bg["r"] + k * (ha - bg["ha"]))
+    exceso = r - neb[0]
+    return np.stack([r, neb[1], neb[2] + 0.15 * exceso])
 
 
-def estirar(rgb, target):
-    """Punto negro por canal + estirado MTF común (enlazado)."""
-    out = np.empty_like(rgb)
-    sub = rgb[:, ::4, ::4]
-    meds = np.median(sub, axis=(1, 2))
-    mads = np.median(np.abs(sub - meds[:, None, None]), axis=(1, 2)) * 1.4826
-    # Mismo margen sobre la mediana en los tres canales: si cada uno usara
-    # su propio ruido, el más ruidoso (azul) quedaría con el fondo más alto.
-    margen = 2.8 * float(np.mean(mads))
-    for c in range(3):
-        bp = max(meds[c] - margen, 0.0)
-        out[c] = np.clip((rgb[c] - bp) / (1.0 - bp), 0, 1)
-    # quitar dominante verde (SCNR neutro medio)
-    out[1] = np.minimum(out[1], (out[0] + out[2]) / 2.0)
-    m = midtone_for(np.median(out[:, ::4, ::4]), target)
-    return np.clip(mtf(out, m), 0, 1)
+def estadisticas(muestra, p, bg):
+    """Punto negro y medios tonos, calculados sobre una muestra a resolución
+    completa para que la vista previa y el final coincidan."""
+    n = mezclar(muestra["neb"], muestra["ha"], p["ha"], bg) * balance(p)
+    meds = np.median(n, axis=(1, 2))
+    mads = np.median(np.abs(n - meds[:, None, None]), axis=(1, 2)) * 1.4826
+    # Mismo margen en los tres canales: así el fondo queda gris neutro.
+    margen = max(0.3, 2.8 - 1.4 * p["negro"]) * float(np.mean(mads))
+    bp = np.maximum(meds - margen, 0.0).astype(np.float32)
+    x = np.clip((n - bp[:, None, None]) / (1 - bp[:, None, None]), 0, 1)
+    x = asinh_color(x, 10 ** p["estirado"])
+    m = midtone_for(np.median(x), p["fondo"])
+    return {"bp": bp[:, None, None], "m": m}
 
 
-def screen(starless, stars, k):
-    return 1.0 - (1.0 - starless) * (1.0 - stars * k)
+def revelar_nebulosa(neb, ha, p, bg, est, escala):
+    n = mezclar(neb, ha, p["ha"], bg) * balance(p)
+    x = np.clip((n - est["bp"]) / (1 - est["bp"]), 0, 1)
+    x = asinh_color(x, 10 ** p["estirado"])
+    x = np.clip(mtf(x, est["m"]), 0, 1)
+    x = contraste(x, p["contraste"], p["fondo"])
+    x = saturar(x, p["saturacion"])
+    x[1] = np.minimum(x[1], (x[0] + x[2]) / 2.0)  # quitar dominante verde
+    # Ruido de color: suavizar solo el color, no el detalle.
+    if p["ruido_color"] > 0:
+        lum = x.mean(axis=0)
+        croma = x - lum
+        suave = desenfocar(croma, 3.0 / escala)
+        x = lum + croma + p["ruido_color"] * (suave - croma)
+    # Ruido del fondo: suavizar donde la imagen es oscura (fondo).
+    if p["ruido_fondo"] > 0:
+        lum = x.mean(axis=0)
+        mascara = 1 - smoothstep(lum, p["fondo"] * 0.8, p["fondo"] + 0.15)
+        suave = desenfocar(x, 2.0 / escala)
+        x = x + (p["ruido_fondo"] * mascara) * (suave - x)
+    return np.clip(x, 0, 1)
+
+
+def umbral_estrellas(picos_log, q):
+    """Brillo mínimo (log10) de las estrellas que se conservan. q va de 0
+    (todas) a 1 (solo las más brillantes), en escala de brillo (magnitudes),
+    no de número de estrellas: así el deslizador responde a lo que se ve."""
+    if q <= 0 or picos_log is None or not len(picos_log):
+        return None
+    lo, hi = np.quantile(picos_log, [0.02, 0.999])
+    return lo + q * (hi - lo)
+
+
+def revelar_estrellas(estrellas, pico, p, est, picos_log, escala):
+    x = estrellas * balance(p)
+    x = asinh_color(x / (1 - float(est["bp"].mean())), 10 ** p["estirado"])
+    x = np.clip(mtf(x, est["m"]), 0, 1)
+    # Las estrellas pequeñas salen con píxeles de colores (patrón Bayer):
+    # se suaviza solo su color, no su forma.
+    lum = x.mean(axis=0)
+    x = lum + desenfocar(x - lum, 1.5 / escala)
+    x = saturar(x, p["color_est"])
+    umbral = umbral_estrellas(picos_log, p["quitar_est"])
+    if umbral is not None:
+        # Fuera las estrellas cuyo pico no llega al umbral; las brillantes
+        # no se tocan.
+        x = x * smoothstep(np.log10(np.maximum(pico, 1e-9)),
+                           umbral - 0.08, umbral + 0.08)
+    return np.clip(x * p["brillo_est"], 0, 1)
 
 
 # ---------------------------------------------------------------- aplicación
+CONTROLES = [
+    ("Nebulosa", [
+        ("ha", "Intensidad H-alpha", 0.0, 4.0),
+        ("negro", "Punto negro", -1.0, 1.5),
+        ("estirado", "Estirado", 0.0, 3.0),
+        ("fondo", "Brillo del fondo", 0.05, 0.35),
+        ("contraste", "Contraste", 0.0, 1.5),
+    ]),
+    ("Color", [
+        ("saturacion", "Saturación", 0.0, 2.5),
+        ("temperatura", "Temperatura (azul ↔ rojo)", -1.0, 1.0),
+        ("tinte", "Tinte (magenta ↔ verde)", -1.0, 1.0),
+    ]),
+    ("Ruido", [
+        ("ruido_color", "Ruido de color", 0.0, 1.0),
+        ("ruido_fondo", "Suavizar fondo", 0.0, 1.0),
+    ]),
+    ("Estrellas", [
+        ("brillo_est", "Brillo de estrellas", 0.0, 1.5),
+        ("color_est", "Color de estrellas", 0.0, 2.0),
+        ("quitar_est", "Quitar estrellas débiles", 0.0, 1.0),
+    ]),
+]
+
+
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("HaRGB + estrellas")
-        self.full = None       # dict con r, g, b, ha a resolución completa
-        self.prev = None       # lo mismo reducido para la vista previa
-        self.stars_prev = None  # (starless, starmask) reducidos
-        self.stars_full = None
+        root.title("Revelado HaRGB")
+        self.datos = None   # resolución completa
+        self.prev = None    # reducido para la vista previa
         self._job = None
+        self.vars = {}
+        self.escalas = {}
 
-        frm = ttk.Frame(root, padding=8)
-        frm.pack(side=tk.LEFT, fill=tk.Y)
+        izq = ttk.Frame(root, padding=8)
+        izq.pack(side=tk.LEFT, fill=tk.Y)
+        der = ttk.Frame(root, padding=(0, 8, 8, 8))
+        der.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        ttk.Button(frm, text="1. Preparar (alinear Ha + RGB)",
-                   command=self.preparar).pack(fill=tk.X, pady=4)
+        ttk.Button(izq, text="1. Preparar (estrellas y fondo)",
+                   command=self.preparar).pack(fill=tk.X)
+        self.v_rehacer = tk.BooleanVar(value=False)
+        ttk.Checkbutton(izq, text="Rehacer aunque esté guardado",
+                        variable=self.v_rehacer).pack(anchor=tk.W, pady=(2, 6))
 
-        self.v_ha = tk.DoubleVar(value=1.0)
-        self.v_str = tk.DoubleVar(value=0.20)
-        self.v_stars = tk.DoubleVar(value=0.5)
+        for titulo, filas in CONTROLES:
+            caja = ttk.LabelFrame(izq, text=titulo, padding=(6, 2))
+            caja.pack(fill=tk.X, pady=3)
+            for clave, texto, lo, hi in filas:
+                self._slider(caja, clave, texto, lo, hi)
+            if titulo == "Estrellas":
+                self.lbl_est = ttk.Label(caja, text="")
+                self.lbl_est.pack(anchor=tk.W)
 
-        self.s_ha = self._slider(frm, "Intensidad H-alpha", self.v_ha, 0.0, 2.5)
-        self._slider(frm, "Estirado (fondo)", self.v_str, 0.05, 0.40)
+        fila = ttk.Frame(izq)
+        fila.pack(fill=tk.X, pady=(8, 0))
+        ttk.Button(fila, text="Valores por defecto",
+                   command=self.restablecer).pack(side=tk.LEFT, expand=True, fill=tk.X)
+        ttk.Button(fila, text="2. Guardar final",
+                   command=self.guardar).pack(side=tk.LEFT, expand=True, fill=tk.X)
 
-        ttk.Button(frm, text="2. Separar estrellas (StarNet)",
-                   command=self.separar).pack(fill=tk.X, pady=(12, 4))
-        self.s_stars = self._slider(frm, "Estrellas (0 = ninguna)",
-                                    self.v_stars, 0.0, 1.0)
-        self.s_stars.state(["disabled"])
-        self.lbl_stars = ttk.Label(frm, text="", foreground="#c60")
-        self.lbl_stars.pack(fill=tk.X)
-
-        ttk.Button(frm, text="3. Guardar final",
-                   command=self.guardar).pack(fill=tk.X, pady=(12, 4))
-
-        self.status = ttk.Label(frm, text="Pulsa 1 para empezar", wraplength=230)
+        self.status = ttk.Label(izq, text="Pulsa 1 para empezar", wraplength=300)
         self.status.pack(fill=tk.X, pady=8)
 
-        self.canvas = ttk.Label(root)
-        self.canvas.pack(side=tk.RIGHT, padx=8, pady=8)
+        self.info = ttk.Label(der, text=self._texto_info(), justify=tk.LEFT,
+                              font=("Menlo", 11))
+        self.info.pack(anchor=tk.W, pady=(0, 6))
+        self.canvas = ttk.Label(der)
+        self.canvas.pack(anchor=tk.NW)
+        self._activar(False)
 
-    def _slider(self, parent, text, var, lo, hi):
-        ttk.Label(parent, text=text).pack(anchor=tk.W, pady=(8, 0))
-        row = ttk.Frame(parent)
-        row.pack(fill=tk.X)
-        sc = ttk.Scale(row, from_=lo, to=hi, variable=var, length=200,
-                       command=lambda _v, t=text: self._changed(t))
+    # -------------------------------------------------------------- interfaz
+    def _slider(self, parent, clave, texto, lo, hi):
+        var = tk.DoubleVar(value=DEFAULTS[clave])
+        self.vars[clave] = var
+        fila = ttk.Frame(parent)
+        fila.pack(fill=tk.X)
+        ttk.Label(fila, text=texto, width=24).pack(side=tk.LEFT)
+        sc = ttk.Scale(fila, from_=lo, to=hi, variable=var, length=160,
+                       command=lambda _v: self._cambio())
         sc.pack(side=tk.LEFT)
-        val = ttk.Label(row, width=5)
+        val = ttk.Label(fila, width=5)
         val.pack(side=tk.LEFT)
         var.trace_add("write", lambda *_: val.config(text=f"{var.get():.2f}"))
         val.config(text=f"{var.get():.2f}")
-        return sc
+        self.escalas[clave] = sc
+
+    def _activar(self, si):
+        for clave, sc in self.escalas.items():
+            ok = si and not (clave == "ha" and self.datos and self.datos["ha"] is None)
+            sc.state(["!disabled"] if ok else ["disabled"])
 
     def _msg(self, text):
         self.status.config(text=text)
         self.root.update()
 
-    # -------------------------------------------------------------- pasos
-    def preparar(self):
+    def params(self):
+        return {k: v.get() for k, v in self.vars.items()}
+
+    def restablecer(self):
+        for k, v in self.vars.items():
+            v.set(DEFAULTS[k])
+        self._cambio()
+
+    def _texto_info(self, extra=""):
         wd = siril.get_siril_wd()
-        if not os.path.exists(os.path.join(wd, "rgb.fit")):
-            messagebox.showerror("Falta rgb.fit",
-                                 f"No encuentro rgb.fit en:\n{wd}")
-            return
-        hay_ha = os.path.exists(os.path.join(wd, "ha.fit"))
-        self._msg("Quitando gradientes y alineando... (puede tardar)")
+        lineas = [
+            resumen_apilado(os.path.join(wd, "rgb.fit"),
+                            os.path.join(wd, "process"), "RGB"),
+            resumen_apilado(os.path.join(wd, "ha.fit"),
+                            os.path.join(wd, "Ha", "process"), "Ha "),
+        ]
+        cam = leer_cabecera(os.path.join(wd, "rgb.fit")).get("INSTRUME")
+        if cam:
+            lineas.append(f"Cámara: {cam}")
+        if extra:
+            lineas.append(extra)
+        return "\n".join(lineas)
 
-        # Se cargan en Siril las menos imágenes posibles (ver cmd()); el resto
-        # se lee y se recorta con numpy.
+    # -------------------------------------------------------------- paso 1
+    def _cache_valida(self, wd, hay_ha):
+        d = os.path.join(wd, CARPETA)
+        necesarios = ["rgb_c.fit", "neb_rgb.fit", "sl_rgb.fit"]
+        if hay_ha:
+            necesarios.append("neb_ha.fit")
+        try:
+            with open(os.path.join(d, "version.txt")) as f:
+                if f.read().strip() != VERSION_CACHE + ("+ha" if hay_ha else ""):
+                    return False
+            hecho = min(os.path.getmtime(os.path.join(d, n)) for n in necesarios)
+        except OSError:
+            return False
+        origen = [os.path.join(wd, "rgb.fit")] + ([os.path.join(wd, "ha.fit")] if hay_ha else [])
+        return all(os.path.getmtime(o) < hecho for o in origen)
+
+    def _calcular(self, wd, hay_ha):
+        d = os.path.join(wd, CARPETA)
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
         cmd("set32bits")
-        ha = None
+        caja = None
         if hay_ha:
-            cmd("load", "ha")
-            cmd("subsky", "3")
-            cmd("save", "ha_bg")
-        cmd("load", "rgb")
-        cmd("subsky", "3")
-        cmd("save", "rgb_bg")
-        cmd("split", "r", "g", "b")
-        self.base = "rgb_bg"  # plantilla para guardar
-        rgb = load_px("rgb_bg")
-
-        if hay_ha:
-            al = os.path.join(wd, "alinear")
-            shutil.rmtree(al, ignore_errors=True)
+            self._msg("Alineando el Ha con el RGB...")
+            cmd("load", "rgb")
+            cmd("split", f"{CARPETA}/r", f"{CARPETA}/g", f"{CARPETA}/b")
+            al = os.path.join(d, "alinear")
             os.makedirs(al)
-            shutil.copy(os.path.join(wd, "r.fit"), os.path.join(al, "01_r.fit"))
-            shutil.copy(os.path.join(wd, "ha_bg.fit"), os.path.join(al, "02_ha.fit"))
-            cmd("cd", "alinear")
+            shutil.copy(os.path.join(d, "r.fit"), os.path.join(al, "01_r.fit"))
+            shutil.copy(os.path.join(wd, "ha.fit"), os.path.join(al, "02_ha.fit"))
+            cmd("cd", f"{CARPETA}/alinear")
             cmd("convert", "al")
             cmd("setref", "al", "1")
             cmd("register", "al", "-transf=homography")
-            cmd("cd", "..")
+            cmd("cd", "../..")
+            ha_al = mono(load_px(f"{CARPETA}/alinear/r_al_00002"))
+            y0, y1, x0, x1 = zona_comun(ha_al)
+            alto = ha_al.shape[0]
+            # crop cuenta la y desde arriba; el array de numpy va de abajo arriba
+            caja = (str(x0), str(alto - y1), str(x1 - x0), str(y1 - y0))
 
-            # Recortar todo a la zona que cubren el Ha y el RGB a la vez:
-            # fuera de ella el Ha alineado es 0 y la mezcla dejaría un marco.
-            ha = mono(load_px("alinear/r_al_00002"))
-            y0, y1, x0, x1 = zona_comun(ha)
-            alto = ha.shape[0]
-            ha = ha[y0:y1, x0:x1]
-            rgb = rgb[:, y0:y1, x0:x1]
-            ha = igualar(ha, rgb[0])
-            # Plantilla del mismo tamaño para guardar. crop cuenta la y desde
-            # arriba; el array de numpy va de abajo arriba.
-            cmd("load", "rgb_bg")
-            cmd("crop", str(x0), str(alto - y1), str(x1 - x0), str(y1 - y0))
-            cmd("save", "rgb_bg_c")
-            self.base = "rgb_bg_c"
+        pasos = [("rgb", "rgb")] + ([(f"{CARPETA}/alinear/r_al_00002", "ha")] if hay_ha else [])
+        for origen, nom in pasos:
+            cmd("load", origen)
+            if caja:
+                cmd("crop", *caja)
+            cmd("save", f"{CARPETA}/{nom}_c")
+            self._msg(f"Separando estrellas del {nom.upper()} con StarNet... (~20 s)")
+            cmd("starnet", "-stretch", "-nostarmask")
+            cmd("save", f"{CARPETA}/sl_{nom}")
+            self._msg(f"Quitando el fondo del {nom.upper()}...")
+            cmd("subsky", "-rbf", "-samples=25", "-tolerance=1.0", "-smooth=0.5")
+            cmd("save", f"{CARPETA}/neb_{nom}")
+        for basura in glob.glob(os.path.join(d, "starnet_*")) + glob.glob(os.path.join(wd, "starnet_*")):
+            os.remove(basura)
+        with open(os.path.join(d, "version.txt"), "w") as f:
+            f.write(VERSION_CACHE + ("+ha" if hay_ha else ""))
 
-        self.full = {"r": rgb[0], "g": rgb[1], "b": rgb[2], "ha": ha}
-        h, w = self.full["r"].shape
-        f = max(1, int(np.ceil(max(h, w) / PREVIEW_MAX)))
-        self.prev = {k: (v[::f, ::f] if v is not None else None)
-                     for k, v in self.full.items()}
-        if ha is None:
-            self.s_ha.state(["disabled"])
-        else:
-            self.s_ha.state(["!disabled"])
-        self._invalidate_stars()
-        self._msg("Listo. Mueve los deslizadores." +
-                  ("" if hay_ha else "\n(No hay ha.fit: solo RGB)"))
-        self.update_preview()
-
-    def _stretched(self, d):
-        rgb = mezclar_ha(d["r"], d["g"], d["b"], d["ha"], self.v_ha.get())
-        return estirar(rgb, self.v_str.get())
-
-    def separar(self):
-        if self.full is None:
+    def preparar(self):
+        wd = siril.get_siril_wd()
+        if not os.path.exists(os.path.join(wd, "rgb.fit")):
+            messagebox.showerror("Falta rgb.fit", f"No encuentro rgb.fit en:\n{wd}")
             return
-        self._msg("Separando estrellas con StarNet... (varios minutos)")
-        img = self._stretched(self.full).astype(np.float32)
-        cmd("load", self.base)
-        with siril.image_lock():  # Siril exige reservar el hilo para cambiar la imagen
-            siril.set_image_pixeldata(img)
-        cmd("save", "estirada")
-        cmd("starnet")
-        sl = load_px("starless_estirada")
-        sm = load_px("starmask_estirada")
-        self.stars_full = (sl, sm)
-        h, w = sl.shape[1:]
-        f = max(1, int(np.ceil(max(h, w) / PREVIEW_MAX)))
-        self.stars_prev = (sl[:, ::f, ::f], sm[:, ::f, ::f])
-        self.s_stars.state(["!disabled"])
-        self.lbl_stars.config(text="")
-        self._msg("Estrellas separadas. Ajusta su cantidad.")
+        hay_ha = os.path.exists(os.path.join(wd, "ha.fit"))
+        t0 = time.time()
+        if self.v_rehacer.get() or not self._cache_valida(wd, hay_ha):
+            self._calcular(wd, hay_ha)
+            origen = f"preparado en {time.time() - t0:.0f} s"
+        else:
+            origen = "leído de la carpeta revelado"
+        self._msg("Leyendo imágenes...")
+
+        rgb = load_px(f"{CARPETA}/rgb_c")
+        neb = load_px(f"{CARPETA}/neb_rgb")
+        sl = load_px(f"{CARPETA}/sl_rgb")
+        ha = mono(load_px(f"{CARPETA}/neb_ha")) if hay_ha else None
+        if ha is not None:
+            ha = igualar(ha, neb[0])
+
+        # Estrellas = original - sin estrellas, sin el ruido residual de StarNet
+        estrellas = np.clip(rgb - sl, 0, None)
+        del rgb, sl
+        lum = estrellas.mean(axis=0)
+        sig = float(np.median(np.abs(lum[::4, ::4] - np.median(lum[::4, ::4])))) * 1.4826
+        estrellas = np.clip(estrellas - 2 * sig, 0, None)
+        lum = estrellas.mean(axis=0)
+        pico = filtro_max(lum, 4)  # brillo máximo de la estrella a la que pertenece cada píxel
+        maximos = (lum == pico) & (lum > max(5 * sig, 1e-5))
+        picos_log = np.sort(np.log10(lum[maximos]))
+
+        bg = {"r": float(np.median(neb[0][::4, ::4])),
+              "ha": float(np.median(ha[::4, ::4])) if ha is not None else 0.0}
+        self.datos = {"neb": neb, "ha": ha, "estrellas": estrellas, "pico": pico,
+                      "picos_log": picos_log, "bg": bg}
+        self.muestra = {"neb": neb[:, ::4, ::4], "ha": ha[::4, ::4] if ha is not None else None}
+
+        h, w = neb.shape[1:]
+        f = max(1, int(math.ceil(max(h, w) / PREVIEW_MAX)))
+        self.f = f
+        self.prev = {"neb": reducir(neb, f), "ha": reducir(ha, f) if ha is not None else None,
+                     "estrellas": reducir(estrellas, f), "pico": reducir(pico, f, "max")}
+
+        wd_info = ""
+        if hay_ha:
+            cab_rgb = leer_cabecera(os.path.join(wd, "rgb.fit"))
+            area = 100.0 * h * w / (int(cab_rgb.get("NAXIS1", w)) * int(cab_rgb.get("NAXIS2", h)))
+            wd_info = f"Zona común Ha+RGB: {w}×{h} px ({area:.0f} % del RGB)"
+        wd_info += f"{' · ' if wd_info else ''}{len(picos_log)} estrellas detectadas"
+        self.info.config(text=self._texto_info(wd_info))
+        self._activar(True)
+        self._msg(f"Listo ({origen}). Mueve los deslizadores.")
         self.update_preview()
 
-    def _invalidate_stars(self):
-        if self.stars_full is not None:
-            self.lbl_stars.config(
-                text="Has cambiado Ha/estirado: vuelve a pulsar 2")
-        self.stars_full = self.stars_prev = None
-        self.s_stars.state(["disabled"])
-
-    def _final(self, full):
-        if full:
-            if self.stars_full is not None:
-                return screen(*self.stars_full, self.v_stars.get())
-            return self._stretched(self.full)
-        if self.stars_prev is not None:
-            return screen(*self.stars_prev, self.v_stars.get())
-        return self._stretched(self.prev)
+    # -------------------------------------------------------------- revelado
+    def _revelar(self, d, escala):
+        p = self.params()
+        est = estadisticas(self.muestra, p, self.datos["bg"])
+        neb = revelar_nebulosa(d["neb"], d["ha"], p, self.datos["bg"], est, escala)
+        est_capa = revelar_estrellas(d["estrellas"], d["pico"], p, est,
+                                     self.datos["picos_log"], escala)
+        return neb, est_capa
 
     def guardar(self):
-        if self.full is None:
+        if self.datos is None:
             return
+        self._msg("Revelando a resolución completa...")
+        neb, est = self._revelar(self.datos, 1)
+        final = screen(neb, est)
+        plantilla = f"{CARPETA}/rgb_c"
         self._msg("Guardando...")
-        img = np.clip(self._final(full=True), 0, 1).astype(np.float32)
-        cmd("load", self.base)
-        with siril.image_lock():  # Siril exige reservar el hilo para cambiar la imagen
-            siril.set_image_pixeldata(img)
-        cmd("save", "final")
-        cmd("savetif", "final")
-        cmd("savejpg", "final", "95")
-        self._msg("Guardado: final.fit, final.tif, final.jpg")
+        guardar_px(final, plantilla, "final", ("fit", "tif", "jpg"))
+        guardar_px(neb, plantilla, "nebulosa", ("tif",))
+        guardar_px(est, plantilla, "estrellas", ("tif",))
+        self._msg("Guardado: final.fit/.tif/.jpg, nebulosa.tif y estrellas.tif")
 
     # -------------------------------------------------------------- previa
-    def _changed(self, which):
+    def _cambio(self):
         if self.prev is None:
             return
-        if not which.startswith("Estrellas"):
-            self._invalidate_stars()
         if self._job:
             self.root.after_cancel(self._job)
-        self._job = self.root.after(150, self.update_preview)
+        self._job = self.root.after(120, self.update_preview)
 
     def update_preview(self):
         self._job = None
-        img = self._final(full=False)
-        img = np.flipud(np.transpose(img, (1, 2, 0)))  # FITS va de abajo a arriba
+        neb, est = self._revelar(self.prev, self.f)
+        picos = self.datos["picos_log"]
+        umbral = umbral_estrellas(picos, self.vars["quitar_est"].get())
+        quedan = len(picos) if umbral is None else int((picos >= umbral).sum())
+        self.lbl_est.config(text=f"Quedan {quedan} de {len(picos)} estrellas")
+        img = np.flipud(np.transpose(screen(neb, est), (1, 2, 0)))  # FITS va de abajo arriba
         im = Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8))
         self._tk = ImageTk.PhotoImage(im)
         self.canvas.config(image=self._tk)
