@@ -1,0 +1,23 @@
+############################################################
+# 01_apilado_color.ssf  —  cámara color (Nikon Z6, Sony A7 III...), tomas normales, SIN darks/flats/bias
+#
+# Carpeta de trabajo (casita de Siril) = tu carpeta de la sesión
+#   TuCarpeta/lights/   <- tus RAW (NEF, ARW...) normales
+#   TuCarpeta/process/  <- vacía
+#
+# Resultado: TuCarpeta/rgb.fit
+############################################################
+requires 1.2.0
+
+cd lights
+convert light -out=../process
+cd ../process
+
+# Sin masters: solo igualar el patrón Bayer y pasar a color
+calibrate light -cfa -equalize_cfa -debayer
+
+register pp_light
+stack r_pp_light rej 3 3 -norm=addscale -output_norm -rgb_equal -32b -out=../rgb
+
+cd ..
+close

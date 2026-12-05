@@ -1,0 +1,56 @@
+############################################################
+# 01_apilado_RGB.ssf
+# Calibración + apilado de una cámara color (OSC)
+#
+# Estructura de carpetas esperada (dentro de la carpeta de trabajo
+# que selecciones en Siril con el botón de "casa"):
+#
+#   biases/   (bias u offsets)
+#   flats/
+#   darks/
+#   lights/
+#   process/  (vacía, la usa Siril)
+#   masters/  (vacía, aquí quedan los masters)
+#
+# Resultado: rgb.fit en la carpeta de trabajo
+############################################################
+requires 1.2.0
+
+# --- BIAS -------------------------------------------------
+cd biases
+convert bias -out=../process
+cd ../process
+stack bias rej 3 3 -nonorm -out=../masters/bias_stacked
+cd ..
+
+# --- FLATS ------------------------------------------------
+cd flats
+convert flat -out=../process
+cd ../process
+calibrate flat -bias=../masters/bias_stacked
+stack pp_flat rej 3 3 -norm=mul -out=../masters/pp_flat_stacked
+cd ..
+
+# --- DARKS ------------------------------------------------
+cd darks
+convert dark -out=../process
+cd ../process
+stack dark rej 3 3 -nonorm -out=../masters/dark_stacked
+cd ..
+
+# --- LIGHTS -----------------------------------------------
+cd lights
+convert light -out=../process
+cd ../process
+
+# Calibrar + debayer
+calibrate light -dark=../masters/dark_stacked -flat=../masters/pp_flat_stacked -cc=dark -cfa -equalize_cfa -debayer
+
+# Alinear
+register pp_light
+
+# Apilar (rechazo sigma 3/3, normalización aditiva con escala)
+stack r_pp_light rej 3 3 -norm=addscale -output_norm -rgb_equal -32b -out=../rgb
+
+cd ..
+close

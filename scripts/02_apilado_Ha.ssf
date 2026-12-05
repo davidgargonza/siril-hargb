@@ -1,0 +1,25 @@
+############################################################
+# 02_apilado_Ha.ssf  —  cámara color (Nikon Z6, Sony A7 III...) + filtro H-alpha, SIN darks/flats/bias
+#
+# Carpeta de trabajo (casita de Siril) = TuCarpeta/Ha/
+#   TuCarpeta/Ha/lights/   <- tus RAW (NEF, ARW...) con el filtro Ha
+#   TuCarpeta/Ha/process/  <- vacía
+#
+# Resultado: TuCarpeta/ha.fit  (junto al rgb.fit)
+#
+# Con filtro Ha solo los píxeles ROJOS del sensor reciben luz:
+# se extraen esos (seqextract_Ha) en vez de pasar a color.
+# -upscale lo devuelve al tamaño original para que encaje con el RGB.
+############################################################
+requires 1.2.0
+
+cd lights
+convert light -out=../process
+cd ../process
+
+seqextract_Ha light -upscale
+register Ha_light
+stack r_Ha_light rej 3 3 -norm=addscale -output_norm -32b -out=../../ha
+
+cd ..
+close

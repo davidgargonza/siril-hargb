@@ -1,0 +1,64 @@
+############################################################
+# 03_combinar_HaRGB.ssf
+# Alinea el Ha con el RGB y lo mete en el canal rojo
+# (y un poco en el azul, opcional). Todo en LINEAL.
+#
+# Carpeta de trabajo con:
+#   rgb.fit       (salida del script 01)
+#   ha.fit        (salida del script 02)
+#   alinear/      (carpeta VACÍA, créala tú)
+#
+# Resultado: haRGB.fit
+#
+# PARÁMETROS A TOCAR (buscar "<<<"):
+#   - fuerza del Ha en rojo   (por defecto 1.0)
+#   - fuerza del Ha en azul   (por defecto 0.15)
+############################################################
+requires 1.2.0
+set32bits
+
+# 1) Quitar gradientes ANTES de mezclar (en lineal)
+load rgb
+subsky 1
+save rgb_bg
+load ha
+subsky 1
+save ha_bg
+
+# 2) Separar canales del RGB
+load rgb_bg
+split r g b
+
+# 3) Alinear Ha contra el canal R (referencia = imagen 1)
+load r
+save alinear/01_r
+load ha_bg
+save alinear/02_ha
+cd alinear
+convert al
+setref al 1
+register al -transf=homography
+# r_al_00001 = R (referencia), r_al_00002 = Ha alineado
+
+# 4) Igualar niveles del Ha con los del R
+load r_al_00002
+linear_match r_al_00001 0 0.92
+save ../ha_lm
+cd ..
+
+# 5) Mezcla
+#   Rojo  : nos quedamos con el mayor entre R y Ha*k ("aclarar")
+#   Azul  : añadimos un poquito de Ha (las zonas HII tiran a rosa
+#           natural, por la H-beta, en vez de rojo "sangre")
+pm "max($r$, $ha_lm$ * 1.0)"
+# <<< fuerza Ha en rojo: cambia 1.0
+save r_new
+
+pm "$b$ + 0.15 * max($ha_lm$ - $r$, 0)"
+# <<< fuerza Ha en azul: cambia 0.15 (0 = desactivar)
+save b_new
+
+# 6) Recomponer
+rgbcomp r_new g b_new -out=haRGB
+
+close

@@ -1,0 +1,71 @@
+############################################################
+# 02_apilado_Ha.ssf
+# Calibración + apilado de las tomas de H-alpha
+#
+# CASO A (este script): cámara MONO con filtro Ha.
+#   Misma estructura de carpetas que el script 01, pero dentro
+#   de una carpeta propia, p.ej. "Ha/":
+#     Ha/biases  Ha/flats  Ha/darks  Ha/lights  Ha/process  Ha/masters
+#   Ejecutar con la carpeta de trabajo apuntando a "Ha/".
+#   Resultado: ../ha.fit  (queda junto a rgb.fit)
+#
+# CASO B: cámara COLOR con filtro dual-band (L-eXtreme, L-eNhance...).
+#   Ver el bloque comentado al final: se extrae el Ha de los
+#   píxeles rojos con seqextract_HaOIII, sin debayer.
+############################################################
+requires 1.2.0
+
+cd biases
+convert bias -out=../process
+cd ../process
+stack bias rej 3 3 -nonorm -out=../masters/bias_stacked
+cd ..
+
+cd flats
+convert flat -out=../process
+cd ../process
+calibrate flat -bias=../masters/bias_stacked
+stack pp_flat rej 3 3 -norm=mul -out=../masters/pp_flat_stacked
+cd ..
+
+cd darks
+convert dark -out=../process
+cd ../process
+stack dark rej 3 3 -nonorm -out=../masters/dark_stacked
+cd ..
+
+cd lights
+convert light -out=../process
+cd ../process
+
+# Mono: SIN -cfa ni -debayer
+calibrate light -dark=../masters/dark_stacked -flat=../masters/pp_flat_stacked -cc=dark
+register pp_light
+stack r_pp_light rej 3 3 -norm=addscale -output_norm -32b -out=../../ha
+
+cd ..
+close
+
+############################################################
+# CASO C (cámara COLOR + filtro Ha de banda estrecha) — sustituir
+# el bloque de LIGHTS por:
+#
+#   calibrate light -dark=../masters/dark_stacked -flat=../masters/pp_flat_stacked -cc=dark -cfa -equalize_cfa
+#   seqextract_Ha pp_light
+#   register Ha_pp_light
+#   stack r_Ha_pp_light rej 3 3 -norm=addscale -output_norm -32b -out=../../ha
+#
+# Con filtro Ha en cámara color solo los píxeles rojos reciben
+# señal: se extraen esos píxeles en vez de hacer debayer (el
+# debayer inventaría verde y azul a partir de ruido).
+############################################################
+# CASO B (OSC + dual-band) — sustituir el bloque de LIGHTS por:
+#
+#   calibrate light -dark=../masters/dark_stacked -flat=../masters/pp_flat_stacked -cc=dark -cfa -equalize_cfa
+#   seqextract_HaOIII pp_light
+#   register Ha_pp_light
+#   stack r_Ha_pp_light rej 3 3 -norm=addscale -output_norm -32b -out=../../ha
+#
+# (el Ha extraído sale a media resolución; el script 03 lo
+#  reescala al alinearlo con el RGB)
+############################################################

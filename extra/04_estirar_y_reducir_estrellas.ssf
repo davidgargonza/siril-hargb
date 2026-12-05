@@ -1,0 +1,48 @@
+############################################################
+# 04_estirar_y_reducir_estrellas.ssf
+# Calibración de color, estirado, separación de estrellas con
+# StarNet y recombinación con las estrellas atenuadas.
+#
+# Requisitos: StarNet (v2) instalado y configurado en
+#   Preferencias > Varios > Ejecutable de StarNet
+#
+# Carpeta de trabajo con: haRGB.fit (salida del 03)
+#   (si no usas Ha, renombra rgb.fit a haRGB.fit)
+#
+# Resultado: final.fit, final.tif (16 bits) y final.jpg
+#
+# PARÁMETROS (buscar "<<<"):
+#   - cantidad de estrellas que se conservan (0.0 - 1.0)
+############################################################
+requires 1.2.0
+set32bits
+
+load haRGB
+
+# 1) Neutralizar fondo / color básico
+#    (para color "científico": platesolve + spcc en Siril 1.4,
+#     ver ESTUDIO.md)
+rmgreen
+
+# 2) Estirado automático enlazado
+autostretch -linked
+save estirada
+
+# 3) Separar estrellas -> starless_estirada.fit + starmask_estirada.fit
+starnet
+
+# 4) Recombinar con las estrellas atenuadas (fusión "screen")
+#    k = 1.0 -> estrellas como estaban
+#    k = 0.5 -> estrellas a la mitad de intensidad
+#    k = 0.0 -> sin estrellas
+pm "1 - (1 - $starless_estirada$) * (1 - $starmask_estirada$ * 0.5)"
+# <<< reducción de estrellas: cambia 0.5
+save final
+
+# 5) Un toque de saturación y exportar
+satu 0.3
+save final
+savetif final
+savejpg final 95
+
+close
