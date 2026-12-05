@@ -1,0 +1,4 @@
+.DS_Store
+__pycache__/
+# Fotos y archivos de prueba (RAW, FITS intermedios): no van al repositorio
+samples/

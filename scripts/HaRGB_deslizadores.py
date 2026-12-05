@@ -12,6 +12,7 @@
 
 import os
 import shutil
+import time
 
 import sirilpy as s
 
@@ -34,15 +35,31 @@ siril.connect()
 # ---------------------------------------------------------------- utilidades
 def cmd(*args):
     siril.cmd(*args)
+    if args[0] in ("load", "save", "crop", "starnet"):
+        # Estos comandos refrescan la ventana de Siril en segundo plano. Si el
+        # siguiente llega antes de que termine, Siril 1.4 puede cerrarse
+        # (signal 11 en display_filename_idle): se le deja un momento.
+        time.sleep(0.3)
 
 
 def load_px(name):
-    """Carga un FITS en Siril y devuelve sus píxeles como float32 0..1."""
-    cmd("load", name)
-    a = np.asarray(siril.get_image_pixeldata(), dtype=np.float32)
+    """Lee un FITS como float32 0..1 sin cambiar la imagen abierta en Siril."""
+    if not name.lower().endswith((".fit", ".fits")):
+        name += ".fit"
+    path = os.path.join(siril.get_siril_wd(), name)
+    a = np.asarray(siril.load_image_from_file(path).data, dtype=np.float32)
     if a.max() > 1.5:  # imagen de 16 bits
         a /= 65535.0
     return a
+
+
+def igualar(ha, ref, lo=0.0, hi=0.92):
+    """Como linear_match de Siril: ajusta ha ≈ ref con una recta (mínimos
+    cuadrados) usando solo los píxeles de ref dentro de [lo, hi]."""
+    h, r = ha[::2, ::2].ravel(), ref[::2, ::2].ravel()
+    m = (r >= lo) & (r <= hi)
+    a, b = np.polyfit(h[m], r[m], 1)
+    return (a * ha + b).astype(np.float32)
 
 
 def mono(a):
@@ -59,6 +76,26 @@ def midtone_for(med, target):
     return med * (1.0 - target) / (med - 2.0 * target * med + target)
 
 
+def zona_comun(ha_alineado, margen=16):
+    """Rectángulo (y0, y1, x0, x1) en el que el Ha alineado tiene datos.
+
+    El Ha puede cubrir menos cielo que el RGB (otra focal, otro encuadre):
+    tras alinearlo, lo que queda fuera de su campo vale 0. Se parte de la
+    caja que rodea los datos y se encoge hasta que no queda ningún hueco,
+    más un margen para el borde interpolado del registro.
+    """
+    valido = ha_alineado > 0
+    filas = np.where(valido.any(axis=1))[0]
+    cols = np.where(valido.any(axis=0))[0]
+    y0, y1, x0, x1 = filas[0], filas[-1] + 1, cols[0], cols[-1] + 1
+    paso = max(4, (y1 - y0) // 400)
+    while y1 - y0 > 2 * paso and x1 - x0 > 2 * paso:
+        if valido[y0:y1, x0:x1].all():
+            break
+        y0, y1, x0, x1 = y0 + paso, y1 - paso, x0 + paso, x1 - paso
+    return y0 + margen, y1 - margen, x0 + margen, x1 - margen
+
+
 def mezclar_ha(r, g, b, ha, k):
     """Rojo: max(R, Ha*k). Azul: un poco del exceso de Ha (tono rosado)."""
     if ha is None or k <= 0:
@@ -72,13 +109,15 @@ def mezclar_ha(r, g, b, ha, k):
 def estirar(rgb, target):
     """Punto negro por canal + estirado MTF común (enlazado)."""
     out = np.empty_like(rgb)
+    sub = rgb[:, ::4, ::4]
+    meds = np.median(sub, axis=(1, 2))
+    mads = np.median(np.abs(sub - meds[:, None, None]), axis=(1, 2)) * 1.4826
+    # Mismo margen sobre la mediana en los tres canales: si cada uno usara
+    # su propio ruido, el más ruidoso (azul) quedaría con el fondo más alto.
+    margen = 2.8 * float(np.mean(mads))
     for c in range(3):
-        ch = rgb[c]
-        sub = ch[::4, ::4]
-        med = np.median(sub)
-        mad = np.median(np.abs(sub - med)) * 1.4826
-        bp = max(med - 2.8 * mad, 0.0)
-        out[c] = np.clip((ch - bp) / (1.0 - bp), 0, 1)
+        bp = max(meds[c] - margen, 0.0)
+        out[c] = np.clip((rgb[c] - bp) / (1.0 - bp), 0, 1)
     # quitar dominante verde (SCNR neutro medio)
     out[1] = np.minimum(out[1], (out[0] + out[2]) / 2.0)
     m = midtone_for(np.median(out[:, ::4, ::4]), target)
@@ -157,39 +196,49 @@ class App:
         hay_ha = os.path.exists(os.path.join(wd, "ha.fit"))
         self._msg("Quitando gradientes y alineando... (puede tardar)")
 
+        # Se cargan en Siril las menos imágenes posibles (ver cmd()); el resto
+        # se lee y se recorta con numpy.
         cmd("set32bits")
-        cmd("load", "rgb")
-        cmd("subsky", "1")
-        cmd("save", "rgb_bg")
-        cmd("split", "r", "g", "b")
         ha = None
         if hay_ha:
             cmd("load", "ha")
-            cmd("subsky", "1")
+            cmd("subsky", "3")
             cmd("save", "ha_bg")
+        cmd("load", "rgb")
+        cmd("subsky", "3")
+        cmd("save", "rgb_bg")
+        cmd("split", "r", "g", "b")
+        self.base = "rgb_bg"  # plantilla para guardar
+        rgb = load_px("rgb_bg")
+
+        if hay_ha:
             al = os.path.join(wd, "alinear")
             shutil.rmtree(al, ignore_errors=True)
             os.makedirs(al)
-            cmd("load", "r")
-            cmd("save", "alinear/01_r")
-            cmd("load", "ha_bg")
-            cmd("save", "alinear/02_ha")
+            shutil.copy(os.path.join(wd, "r.fit"), os.path.join(al, "01_r.fit"))
+            shutil.copy(os.path.join(wd, "ha_bg.fit"), os.path.join(al, "02_ha.fit"))
             cmd("cd", "alinear")
             cmd("convert", "al")
             cmd("setref", "al", "1")
             cmd("register", "al", "-transf=homography")
-            cmd("load", "r_al_00002")
-            cmd("linear_match", "r_al_00001", "0", "0.92")
-            cmd("save", "../ha_lm")
             cmd("cd", "..")
-            ha = mono(load_px("ha_lm"))
 
-        self.full = {
-            "r": mono(load_px("r")),
-            "g": mono(load_px("g")),
-            "b": mono(load_px("b")),
-            "ha": ha,
-        }
+            # Recortar todo a la zona que cubren el Ha y el RGB a la vez:
+            # fuera de ella el Ha alineado es 0 y la mezcla dejaría un marco.
+            ha = mono(load_px("alinear/r_al_00002"))
+            y0, y1, x0, x1 = zona_comun(ha)
+            alto = ha.shape[0]
+            ha = ha[y0:y1, x0:x1]
+            rgb = rgb[:, y0:y1, x0:x1]
+            ha = igualar(ha, rgb[0])
+            # Plantilla del mismo tamaño para guardar. crop cuenta la y desde
+            # arriba; el array de numpy va de abajo arriba.
+            cmd("load", "rgb_bg")
+            cmd("crop", str(x0), str(alto - y1), str(x1 - x0), str(y1 - y0))
+            cmd("save", "rgb_bg_c")
+            self.base = "rgb_bg_c"
+
+        self.full = {"r": rgb[0], "g": rgb[1], "b": rgb[2], "ha": ha}
         h, w = self.full["r"].shape
         f = max(1, int(np.ceil(max(h, w) / PREVIEW_MAX)))
         self.prev = {k: (v[::f, ::f] if v is not None else None)
@@ -212,8 +261,9 @@ class App:
             return
         self._msg("Separando estrellas con StarNet... (varios minutos)")
         img = self._stretched(self.full).astype(np.float32)
-        cmd("load", "rgb_bg")
-        siril.set_image_pixeldata(img)
+        cmd("load", self.base)
+        with siril.image_lock():  # Siril exige reservar el hilo para cambiar la imagen
+            siril.set_image_pixeldata(img)
         cmd("save", "estirada")
         cmd("starnet")
         sl = load_px("starless_estirada")
@@ -248,8 +298,9 @@ class App:
             return
         self._msg("Guardando...")
         img = np.clip(self._final(full=True), 0, 1).astype(np.float32)
-        cmd("load", "rgb_bg")
-        siril.set_image_pixeldata(img)
+        cmd("load", self.base)
+        with siril.image_lock():  # Siril exige reservar el hilo para cambiar la imagen
+            siril.set_image_pixeldata(img)
         cmd("save", "final")
         cmd("savetif", "final")
         cmd("savejpg", "final", "95")
