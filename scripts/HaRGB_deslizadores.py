@@ -30,14 +30,13 @@ except Exception:
 
 import numpy as np
 import tkinter as tk
-from numpy.lib.stride_tricks import sliding_window_view
 from tkinter import ttk, messagebox
 from PIL import Image, ImageTk
 
 PREVIEW_MAX = 900   # px de lado mayor en la vista previa
 ZOOMS = ("Ajustar", "100 %", "200 %", "400 %")
 CARPETA = "revelado"  # archivos intermedios y caché del paso 1
-VERSION_CACHE = "2"   # cambiarla obliga a rehacer el paso 1
+VERSION_CACHE = "3"   # cambiarla obliga a rehacer el paso 1
 
 siril = s.SirilInterface()
 siril.connect()
@@ -193,13 +192,13 @@ def midtone_for(med, target):
     return med * (1.0 - target) / (med - 2.0 * target * med + target)
 
 
-def igualar(ha, ref, lo=0.0, hi=0.92):
-    """Como linear_match de Siril: ajusta ha ≈ ref con una recta (mínimos
-    cuadrados) usando solo los píxeles de ref dentro de [lo, hi]."""
+def ajuste_lineal(ha, ref, lo=0.0, hi=0.92):
+    """Como linear_match de Siril: recta (a, b) con ha·a + b ≈ ref (mínimos
+    cuadrados), usando solo los píxeles de ref dentro de [lo, hi]."""
     h, r = ha[::2, ::2].ravel(), ref[::2, ::2].ravel()
     m = (r >= lo) & (r <= hi)
     a, b = np.polyfit(h[m], r[m], 1)
-    return (a * ha + b).astype(np.float32)
+    return float(a), float(b)
 
 
 def zona_comun(ha_alineado, margen=16):
@@ -233,10 +232,16 @@ def reducir(a, f, modo="media"):
 
 
 def filtro_max(a, r):
-    """Máximo en una ventana (2r+1)² de una imagen 2D."""
+    """Máximo en un disco de radio r de una imagen 2D (redondo, para que
+    las máscaras de estrellas no salgan cuadradas)."""
+    h, w = a.shape
     p = np.pad(a, r, mode="edge")
-    p = sliding_window_view(p, 2 * r + 1, axis=0).max(axis=-1)
-    return sliding_window_view(p, 2 * r + 1, axis=1).max(axis=-1)
+    out = a.copy()
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            if dx * dx + dy * dy <= r * r + r:
+                np.maximum(out, p[r + dy:r + dy + h, r + dx:r + dx + w], out=out)
+    return out
 
 
 def _caja(a, r, eje):
@@ -302,8 +307,9 @@ DEFAULTS = {
     "saturacion": 1.3,
     "temperatura": 0.0,
     "tinte": 0.0,
-    "ruido_color": 0.6,
-    "ruido_fondo": 0.3,
+    "ruido_fondo": 1.5,  # 0–1: NL-Bayes en el fondo; 1–2: además suavizado grande
+    "ruido_neb": 0.4,    # ... y en la nebulosa, donde importa más el detalle
+    "ruido_color": 0.5,
     "brillo_est": 0.85,
     "color_est": 0.8,
     "quitar_est": 0.25,
@@ -338,11 +344,24 @@ def estadisticas(muestra, p, bg):
     x = np.clip((n - bp[:, None, None]) / (1 - bp[:, None, None]), 0, 1)
     x = asinh_color(x, 10 ** p["estirado"])
     m = midtone_for(np.median(x), p["fondo"])
-    return {"bp": bp[:, None, None], "m": m}
+    return {"bp": bp[:, None, None], "m": m,
+            "med": float(np.mean(meds)), "sig": float(np.mean(mads))}
 
 
-def revelar_nebulosa(neb, ha, p, bg, est, escala):
-    n = mezclar(neb, ha, p["ha"], bg) * balance(p)
+def revelar_nebulosa(neb, ha, neb_dn, ha_dn, p, bg, est, escala):
+    bal = balance(p)
+    n = mezclar(neb, ha, p["ha"], bg) * bal
+    nebulosa = None
+    if neb_dn is not None:
+        # Reducción de ruido: mezcla con la versión limpiada por NL-Bayes en
+        # el paso 1. Más fuerte en el fondo que en la nebulosa, separados
+        # por una máscara suave hecha con la imagen ya limpia.
+        limpia = mezclar(neb_dn, ha_dn, p["ha"], bg) * bal
+        nebulosa = smoothstep(limpia.mean(axis=0) - est["med"],
+                              2 * est["sig"], 8 * est["sig"])
+        fondo = min(p["ruido_fondo"], 1.0)
+        cuanto = fondo + (p["ruido_neb"] - fondo) * nebulosa
+        n = n + cuanto * (limpia - n)
     x = np.clip((n - est["bp"]) / (1 - est["bp"]), 0, 1)
     x = asinh_color(x, 10 ** p["estirado"])
     x = np.clip(mtf(x, est["m"]), 0, 1)
@@ -355,12 +374,12 @@ def revelar_nebulosa(neb, ha, p, bg, est, escala):
         croma = x - lum
         suave = desenfocar(croma, 3.0 / escala)
         x = lum + croma + p["ruido_color"] * (suave - croma)
-    # Ruido del fondo: suavizar donde la imagen es oscura (fondo).
-    if p["ruido_fondo"] > 0:
-        lum = x.mean(axis=0)
-        mascara = 1 - smoothstep(lum, p["fondo"] * 0.8, p["fondo"] + 0.15)
-        suave = desenfocar(x, 2.0 / escala)
-        x = x + (p["ruido_fondo"] * mascara) * (suave - x)
+    # "Ruido del fondo" por encima de 1: además de NL-Bayes, suavizado de
+    # escala grande solo en el fondo (la nebulosa y las estrellas no se tocan).
+    extra = p["ruido_fondo"] - 1.0
+    if extra > 0 and nebulosa is not None:
+        suave = desenfocar(x, 3.0 / escala)
+        x = x + (extra * (1 - nebulosa)) * (suave - x)
     return np.clip(x, 0, 1)
 
 
@@ -386,9 +405,10 @@ def revelar_estrellas(estrellas, pico, p, est, picos_log, escala):
     umbral = umbral_estrellas(picos_log, p["quitar_est"])
     if umbral is not None:
         # Fuera las estrellas cuyo pico no llega al umbral; las brillantes
-        # no se tocan.
-        x = x * smoothstep(np.log10(np.maximum(pico, 1e-9)),
-                           umbral - 0.08, umbral + 0.08)
+        # no se tocan. El borde de la máscara se suaviza para no morderlas.
+        peso = smoothstep(np.log10(np.maximum(pico, 1e-9)),
+                          umbral - 0.08, umbral + 0.08)
+        x = x * desenfocar(peso, 1.5 / escala)
     return np.clip(x * p["brillo_est"], 0, 1)
 
 
@@ -407,8 +427,9 @@ CONTROLES = [
         ("tinte", "Tinte (magenta ↔ verde)", -1.0, 1.0),
     ]),
     ("Ruido", [
+        ("ruido_fondo", "Ruido del fondo", 0.0, 2.0),
+        ("ruido_neb", "Ruido de la nebulosa", 0.0, 1.0),
         ("ruido_color", "Ruido de color", 0.0, 1.0),
-        ("ruido_fondo", "Suavizar fondo", 0.0, 1.0),
     ]),
     ("Estrellas", [
         ("brillo_est", "Brillo de estrellas", 0.0, 1.5),
@@ -531,9 +552,9 @@ class App:
     # -------------------------------------------------------------- paso 1
     def _cache_valida(self, wd, hay_ha):
         d = os.path.join(wd, CARPETA)
-        necesarios = ["rgb_c.fit", "neb_rgb.fit", "sl_rgb.fit"]
+        necesarios = ["rgb_c.fit", "neb_rgb.fit", "sl_rgb.fit", "nebdn_rgb.fit"]
         if hay_ha:
-            necesarios.append("neb_ha.fit")
+            necesarios += ["neb_ha.fit", "nebdn_ha.fit"]
         try:
             with open(os.path.join(d, "version.txt")) as f:
                 if f.read().strip() != VERSION_CACHE + ("+ha" if hay_ha else ""):
@@ -581,6 +602,9 @@ class App:
             self._msg(f"Quitando el fondo del {nom.upper()}...")
             cmd("subsky", "-rbf", "-samples=25", "-tolerance=1.0", "-smooth=0.5")
             cmd("save", f"{CARPETA}/neb_{nom}")
+            self._msg(f"Reduciendo el ruido del {nom.upper()} (NL-Bayes)... (~10 s)")
+            cmd("denoise", "-nocosmetic")
+            cmd("save", f"{CARPETA}/nebdn_{nom}")
         for basura in glob.glob(os.path.join(d, "starnet_*")) + glob.glob(os.path.join(wd, "starnet_*")):
             os.remove(basura)
         with open(os.path.join(d, "version.txt"), "w") as f:
@@ -603,24 +627,38 @@ class App:
         rgb = load_px(f"{CARPETA}/rgb_c")
         neb = load_px(f"{CARPETA}/neb_rgb")
         sl = load_px(f"{CARPETA}/sl_rgb")
-        ha = mono(load_px(f"{CARPETA}/neb_ha")) if hay_ha else None
-        if ha is not None:
-            ha = igualar(ha, neb[0])
+        neb_dn = load_px(f"{CARPETA}/nebdn_rgb")
+        ha = ha_dn = None
+        if hay_ha:
+            ha = mono(load_px(f"{CARPETA}/neb_ha"))
+            ha_dn = mono(load_px(f"{CARPETA}/nebdn_ha"))
+            a, b = ajuste_lineal(ha, neb[0])
+            ha, ha_dn = a * ha + b, a * ha_dn + b
 
-        # Estrellas = original - sin estrellas, sin el ruido residual de StarNet
-        estrellas = np.clip(rgb - sl, 0, None)
+        self._msg("Separando la capa de estrellas...")
+        # Estrellas = original − sin estrellas, enteras (con sus alas), pero
+        # solo donde hay estrella: una máscara suave y redonda deja fuera el
+        # ruido del fondo, que así no se cuela en la capa de estrellas.
+        estrellas = rgb - sl
         del rgb, sl
-        lum = estrellas.mean(axis=0)
+        lum = desenfocar(estrellas.mean(axis=0), 1)
         sig = float(np.median(np.abs(lum[::4, ::4] - np.median(lum[::4, ::4])))) * 1.4826
-        estrellas = np.clip(estrellas - 2 * sig, 0, None)
-        lum = estrellas.mean(axis=0)
+        nucleo = smoothstep(lum, 2 * sig, 6 * sig)
+        mascara = desenfocar(filtro_max(nucleo, 2), 1.5)
+        estrellas = np.clip(estrellas, 0, None) * mascara
+        # Las alas débiles llevan el ruido del fondo que las rodea: se
+        # suavizan ahí y se deja el núcleo de cada estrella nítido.
+        alas = 1 - smoothstep(lum, 6 * sig, 30 * sig)
+        estrellas += alas * (desenfocar(estrellas, 1) - estrellas)
+        del nucleo, mascara, alas
         pico = filtro_max(lum, 4)  # brillo máximo de la estrella a la que pertenece cada píxel
-        maximos = (lum == pico) & (lum > max(5 * sig, 1e-5))
+        maximos = (lum == pico) & (lum > 5 * sig)
         picos_log = np.sort(np.log10(lum[maximos]))
 
         bg = {"r": float(np.median(neb[0][::4, ::4])),
               "ha": float(np.median(ha[::4, ::4])) if ha is not None else 0.0}
-        self.datos = {"neb": neb, "ha": ha, "estrellas": estrellas, "pico": pico,
+        self.datos = {"neb": neb, "ha": ha, "neb_dn": neb_dn, "ha_dn": ha_dn,
+                      "estrellas": estrellas, "pico": pico,
                       "picos_log": picos_log, "bg": bg}
         self.muestra = {"neb": neb[:, ::4, ::4], "ha": ha[::4, ::4] if ha is not None else None}
 
@@ -628,8 +666,9 @@ class App:
         f = max(1, int(math.ceil(max(h, w) / PREVIEW_MAX)))
         self.f = f
         self.centro = (w // 2, h // 2)
-        self.prev = {"neb": reducir(neb, f), "ha": reducir(ha, f) if ha is not None else None,
-                     "estrellas": reducir(estrellas, f), "pico": reducir(pico, f, "max")}
+        red = (lambda a: None if a is None else reducir(a, f))
+        self.prev = {"neb": red(neb), "ha": red(ha), "neb_dn": red(neb_dn), "ha_dn": red(ha_dn),
+                     "estrellas": red(estrellas), "pico": reducir(pico, f, "max")}
 
         wd_info = ""
         if hay_ha:
@@ -646,7 +685,8 @@ class App:
     def _revelar(self, d, escala):
         p = self.params()
         est = estadisticas(self.muestra, p, self.datos["bg"])
-        neb = revelar_nebulosa(d["neb"], d["ha"], p, self.datos["bg"], est, escala)
+        neb = revelar_nebulosa(d["neb"], d["ha"], d["neb_dn"], d["ha_dn"], p,
+                               self.datos["bg"], est, escala)
         est_capa = revelar_estrellas(d["estrellas"], d["pico"], p, est,
                                      self.datos["picos_log"], escala)
         return neb, est_capa
@@ -711,10 +751,8 @@ class App:
         m = 16  # margen para que los desenfoques no noten el borde del trozo
         ya0, ya1 = max(0, a0 - m), min(H, a1 + m)
         xa0, xa1 = max(0, x0 - m), min(W, x0 + cw + m)
-        trozo = {"neb": d["neb"][:, ya0:ya1, xa0:xa1],
-                 "ha": None if d["ha"] is None else d["ha"][ya0:ya1, xa0:xa1],
-                 "estrellas": d["estrellas"][:, ya0:ya1, xa0:xa1],
-                 "pico": d["pico"][ya0:ya1, xa0:xa1]}
+        trozo = {k: (None if d[k] is None else d[k][..., ya0:ya1, xa0:xa1])
+                 for k in ("neb", "ha", "neb_dn", "ha_dn", "estrellas", "pico")}
         neb, est = self._revelar(trozo, 1)
         img = screen(neb, est)[:, a0 - ya0:a0 - ya0 + ch, x0 - xa0:x0 - xa0 + cw]
         self.lbl_zoom.config(text=f"x {x0}–{x0 + cw}, y {y0}–{y0 + ch} · arrastra para moverte")
