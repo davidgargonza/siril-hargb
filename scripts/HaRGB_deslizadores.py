@@ -35,6 +35,7 @@ from tkinter import ttk, messagebox
 from PIL import Image, ImageTk
 
 PREVIEW_MAX = 900   # px de lado mayor en la vista previa
+ZOOMS = ("Ajustar", "100 %", "200 %", "400 %")
 CARPETA = "revelado"  # archivos intermedios y caché del paso 1
 VERSION_CACHE = "2"   # cambiarla obliga a rehacer el paso 1
 
@@ -460,8 +461,23 @@ class App:
         self.info = ttk.Label(der, text=self._texto_info(), justify=tk.LEFT,
                               font=("Menlo", 11))
         self.info.pack(anchor=tk.W, pady=(0, 6))
-        self.canvas = ttk.Label(der)
+
+        barra = ttk.Frame(der)
+        barra.pack(anchor=tk.W, pady=(0, 4))
+        ttk.Label(barra, text="Zoom:").pack(side=tk.LEFT)
+        self.v_zoom = tk.StringVar(value=ZOOMS[0])
+        for z in ZOOMS:
+            ttk.Radiobutton(barra, text=z, value=z, variable=self.v_zoom,
+                            command=self._cambio).pack(side=tk.LEFT, padx=2)
+        self.lbl_zoom = ttk.Label(barra, text="", foreground="#888")
+        self.lbl_zoom.pack(side=tk.LEFT, padx=8)
+
+        self.canvas = ttk.Label(der, padding=0)
         self.canvas.pack(anchor=tk.NW)
+        self.canvas.bind("<ButtonPress-1>", self._pulsar)
+        self.canvas.bind("<B1-Motion>", self._arrastrar)
+        self.centro = (0, 0)  # centro de la vista con zoom, px de la imagen (y desde arriba)
+        self._arrastre = None
         self._activar(False)
 
     # -------------------------------------------------------------- interfaz
@@ -611,6 +627,7 @@ class App:
         h, w = neb.shape[1:]
         f = max(1, int(math.ceil(max(h, w) / PREVIEW_MAX)))
         self.f = f
+        self.centro = (w // 2, h // 2)
         self.prev = {"neb": reducir(neb, f), "ha": reducir(ha, f) if ha is not None else None,
                      "estrellas": reducir(estrellas, f), "pico": reducir(pico, f, "max")}
 
@@ -648,24 +665,82 @@ class App:
         self._msg("Guardado: final.fit/.tif/.jpg, nebulosa.tif y estrellas.tif")
 
     # -------------------------------------------------------------- previa
-    def _cambio(self):
+    def _cambio(self, espera=120):
         if self.prev is None:
             return
         if self._job:
             self.root.after_cancel(self._job)
-        self._job = self.root.after(120, self.update_preview)
+        self._job = self.root.after(espera, self.update_preview)
+
+    def _zoom(self):
+        """0 = ajustar a la ventana; si no, aumento (1, 2 o 4)."""
+        v = self.v_zoom.get()
+        return 0 if v == ZOOMS[0] else int(v.split()[0]) // 100
+
+    def _pulsar(self, e):
+        if self.prev is None:
+            return
+        z = self._zoom()
+        if z == 0:
+            # Clic en la vista completa: ampliar al 100 % centrado ahí.
+            self.centro = (e.x * self.f, e.y * self.f)
+            self.v_zoom.set(ZOOMS[1])
+            self._cambio()
+        else:
+            self._arrastre = (e.x, e.y, self.centro)
+
+    def _arrastrar(self, e):
+        z = self._zoom()
+        if self._arrastre is None or z == 0:
+            return
+        x, y, (cx, cy) = self._arrastre
+        self.centro = (cx - (e.x - x) / z, cy - (e.y - y) / z)
+        self._cambio(espera=40)
+
+    def _vista_ampliada(self, z):
+        """Revela solo el trozo visible, a resolución completa."""
+        d = self.datos
+        H, W = d["neb"].shape[1:]
+        ph, pw = self.prev["neb"].shape[1:]
+        cw, ch = min(W, -(-pw // z)), min(H, -(-ph // z))
+        x0 = int(np.clip(self.centro[0] - cw / 2, 0, W - cw))
+        y0 = int(np.clip(self.centro[1] - ch / 2, 0, H - ch))
+        self.centro = (x0 + cw / 2, y0 + ch / 2)
+        # y0 cuenta desde arriba; las filas del array van de abajo arriba
+        a0, a1 = H - (y0 + ch), H - y0
+        m = 16  # margen para que los desenfoques no noten el borde del trozo
+        ya0, ya1 = max(0, a0 - m), min(H, a1 + m)
+        xa0, xa1 = max(0, x0 - m), min(W, x0 + cw + m)
+        trozo = {"neb": d["neb"][:, ya0:ya1, xa0:xa1],
+                 "ha": None if d["ha"] is None else d["ha"][ya0:ya1, xa0:xa1],
+                 "estrellas": d["estrellas"][:, ya0:ya1, xa0:xa1],
+                 "pico": d["pico"][ya0:ya1, xa0:xa1]}
+        neb, est = self._revelar(trozo, 1)
+        img = screen(neb, est)[:, a0 - ya0:a0 - ya0 + ch, x0 - xa0:x0 - xa0 + cw]
+        self.lbl_zoom.config(text=f"x {x0}–{x0 + cw}, y {y0}–{y0 + ch} · arrastra para moverte")
+        return img
 
     def update_preview(self):
         self._job = None
-        neb, est = self._revelar(self.prev, self.f)
+        z = self._zoom()
+        if z == 0:
+            neb, est = self._revelar(self.prev, self.f)
+            img = screen(neb, est)
+            self.lbl_zoom.config(text="clic en la imagen para verla al 100 %")
+        else:
+            img = self._vista_ampliada(z)
         picos = self.datos["picos_log"]
         umbral = umbral_estrellas(picos, self.vars["quitar_est"].get())
         quedan = len(picos) if umbral is None else int((picos >= umbral).sum())
         self.lbl_est.config(text=f"Quedan {quedan} de {len(picos)} estrellas")
-        img = np.flipud(np.transpose(screen(neb, est), (1, 2, 0)))  # FITS va de abajo arriba
+        img = np.flipud(np.transpose(img, (1, 2, 0)))  # FITS va de abajo arriba
         im = Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8))
+        if z > 1:
+            # Píxeles grandes, sin suavizar, para ver el detalle real
+            ph, pw = self.prev["neb"].shape[1:]
+            im = im.resize((im.width * z, im.height * z), Image.NEAREST).crop((0, 0, pw, ph))
         self._tk = ImageTk.PhotoImage(im)
-        self.canvas.config(image=self._tk)
+        self.canvas.config(image=self._tk, cursor="fleur" if z else "crosshair")
 
 
 def main():
